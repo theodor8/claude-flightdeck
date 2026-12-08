@@ -1,6 +1,6 @@
-import type { On } from 'claude-code'
+import type { On, RenderElement } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
-import type { TestBody } from 'claude-code/testing'
+import type { Plugin, TestBody } from 'claude-code/testing'
 
 import {
   DEFAULT_ARCHITECT,
@@ -9,12 +9,14 @@ import {
   DEFAULT_USAGE,
   COMPACT_TRIES,
   addCard,
+  cardsFit,
   cellWidth,
   piecesThatFit,
   afterCompactRead,
   claimCompactRead,
   faultKey,
   forgetCompactRead,
+  knowsMono,
   resumeCard,
   afterCall,
   applyStep,
@@ -46,6 +48,8 @@ import {
   recordCheck,
   redact,
   settleCheck,
+  shorten,
+  stripControl,
   trimRecent,
   startConsult,
   stepSpeed,
@@ -62,6 +66,52 @@ test('redaction masks credentials before anything is stored', () => {
   expect(redact('password=hunter2 ls')).not.toContain('hunter2')
   expect(redact('ls -la src/')).toBe('ls -la src/')
   expect(describeInput('Read', { file_path: 'C:\\Users\\me\\proj\\src\\main.ts' })).toBe('Read → src/main.ts')
+})
+
+// From #35, thanks @ai94iq.
+test('redaction masks quoted values, JSON keys, PEM keys and more token shapes', () => {
+  expect(redact('login --password "two words" next')).toBe('login --password ••• next')
+  expect(redact("login --token 'a b' next")).not.toContain(' b')
+  expect(redact(`curl -d '{"password":"hunter2"}' x`)).not.toContain('hunter2')
+  expect(redact(`{"api_key": "abc123def456ghi", "n": 1}`)).toBe(`{"api_key": •••, "n": 1}`)
+  expect(redact(`{'token':'s3cr3tvalue'}`)).not.toContain('s3cr3tvalue')
+  // An unquoted value is masked up to the next space, commas and braces with it.
+  expect(redact('password=ab,cd next')).toBe('password=••• next')
+  expect(redact('secret: p,ss}w0rd')).toBe('secret: •••')
+  expect(redact('echo "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----" > k')).toBe('echo "•••" > k')
+  expect(redact('-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXk cut off here')).toBe('•••')
+  expect(redact('id AKIAIOSFODNN7EXAMPLE x')).toBe('id ••• x')
+  expect(redact('id ASIAIOSFODNN7EXAMPLE x')).not.toContain('IOSFODNN7')
+  expect(redact('url?k=AIzaSyA1234567890abcdefghijklmnopqrstuv')).not.toContain('1234567890')
+  expect(redact('t eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl x')).toBe('t ••• x')
+  expect(redact('gh ghu_abcdefghijklmnop ghr_abcdefghijklmnop')).toBe('gh ••• •••')
+  expect(redact('gh github_pat_11ABCDEFG0123456789_abcdefXYZ')).not.toContain('0123456789')
+  expect(redact('slack xoxb-1234-5678-abcdEFGH')).not.toContain('abcdEFGH')
+  expect(redact('jira ATATT3xFfGF0abcdefghijklmnop12345=AB12CD34')).not.toContain('abcdefghij')
+  // A URL's password, whatever the scheme; a URL with no password in it is left alone.
+  expect(redact('git clone https://bob:p:a$s@host/r.git')).toBe('git clone https://bob:•••@host/r.git')
+  expect(redact('s3://reader:wJalrXUtnFEMI/K7MDENG/bPxRfiCY@bucket/x')).toBe('s3://reader:•••@bucket/x')
+  expect(redact('two https://u:p1@a and ftp://v:p2@b')).toBe('two https://u:•••@a and ftp://v:•••@b')
+  const plain = 'see https://example.com/a:b@c and git+ssh://git@host:repo'
+  expect(redact(plain)).toBe(plain)
+})
+
+// Each of these took seconds once, from a pattern that started at every `.`, `-` or `://` of a run and scanned
+// to its end: the URL pattern on main, and the first forms of the JWT and URL patterns in #35.
+test('redaction stays fast on long runs that would make a pattern quadratic', () => {
+  for (const s of ['a.'.repeat(200_000), 'eyJ-'.repeat(100_000), 'a://a:'.repeat(70_000), `x://u:${'p/'.repeat(200_000)}`, 'password="'.repeat(40_000), 'sk-'.repeat(130_000)]) {
+    const t0 = Date.now()
+    redact(s)
+    expect(Date.now() - t0).toBeLessThan(500)
+  }
+})
+
+test('text drawn from tools and agents loses its control bytes, and advice its credentials', () => {
+  expect(shorten('a\u001b[2Jb\u009bc\u0007d', 20)).toBe('a[2Jbcd')
+  expect(shorten('one\ttwo\r\nthree', 20)).toBe('one two three')
+  expect(stripControl('x\u001b]0;title\u0007y\nz')).toBe('x]0;titley\nz')
+  expect(stripControl('a\r\nb\rc\u000bd\u000ce\tf')).toBe('a\nb\nc d e\tf')
+  expect(adviceLine('Use password=hunter2 for the db')).toBe('Use password=••• for the db')
 })
 
 const check = (id: string, verdict: Check['verdict'], bucket: Check['bucket'] = 'shell'): Check => ({
@@ -351,6 +401,39 @@ test('subagents become cards, then swimlanes past the card limit; a card expands
   }
 })
 
+test('cards fit 20 columns and a gap each, between one and the limit', () => {
+  expect([cardsFit(24, 3), cardsFit(41, 3), cardsFit(62, 3), cardsFit(64, 3), cardsFit(120, 3), cardsFit(120, 6)]).toEqual([1, 2, 3, 3, 3, 5])
+})
+
+// #32: the receipt sat flush against swimlanes, or against an expanded card, with no connector between.
+test('the panel below the agents gets a connector unless the cards end on their merge rail', async ($, on) => {
+  engine(on)
+  let n = 0
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: `gp${++n}` }))
+  await $.turn.start({ text: 'fan out', turnId: 'GP1' }) // a turn running: the receipt shows below the agents
+  await $.agent.spawn(spawn('general-purpose', 'Write the parser tests'))
+  await $.agent.spawn(spawn('Explore', 'Map the call sites'))
+
+  const cardsUi = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+  expect(await cardsUi.find({ key: 'merge' })).toBeDefined()
+  expect(await cardsUi.find({ key: 'link-receipt' })).toBeUndefined() // the merge rail leads on
+  await cardsUi.press({ key: 'card-gp1' })
+  expect(await cardsUi.find({ text: /^Write the parser tests$/ })).toBeDefined() // expanded below the cards
+  expect(await cardsUi.find({ key: 'link-receipt' })).toBeDefined()
+  await cardsUi.press({ key: 'card-gp1' })
+  expect(await cardsUi.find({ key: 'link-receipt' })).toBeUndefined()
+  await cardsUi.unmount()
+
+  await $.agent.spawn(spawn('general-purpose', 'Implement the parser'))
+  await $.agent.spawn(spawn('general-purpose', 'Review the parser'))
+  for (const cols of [40, 64, 120]) {
+    const lanesUi = await $.ui.mount({ ...pane(cols), surface: 'terminal' })
+    expect(await lanesUi.find({ text: /━/ })).toBeDefined() // swimlanes
+    expect(await lanesUi.find({ key: 'link-receipt' })).toBeDefined()
+    await lanesUi.unmount()
+  }
+})
+
 test('the server-side advisor is read from assistant rows: consulting, then on call', async ($, on) => {
   engine(on)
   await $.turn.start({ text: 'plan it', turnId: 'T2' })
@@ -373,6 +456,31 @@ test('the server-side advisor is read from assistant rows: consulting, then on c
   const after = await $.ui.mount({ ...pane(64), surface: 'terminal' })
   expect(await after.find({ text: /ARCHITECT · on call/ })).toBeDefined()
   expect(await after.find({ text: /^1$/ })).toBeDefined()
+  await after.unmount()
+})
+
+// The built-in guard passes user plugins over on the attachment, hook-context and compaction doors,
+// so the hook subscribes to the response door alone, which is where the assistant's rows come in.
+test('the server-side advisor is read only from rows that come in by the response door', async ($, on) => {
+  engine(on)
+  await $.turn.start({ text: 'plan it', turnId: 'T5' })
+  const row = (door: 'response' | 'hook-context', id: string) =>
+    $.session
+      .append({
+        message: { type: 'assistant', role: 'assistant', content: [{ type: 'server_tool_use', id, name: 'advisor', input: {} }] as never },
+        door,
+        origin: { kind: 'model', model: 'claude-opus-5-5' } as never,
+        uuid: `u${++spawnN}`,
+      })
+      .catch(() => undefined) // the test has no transcript to store rows in
+  await row('hook-context', 'srvH')
+  const before = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+  expect(await before.find({ text: /ARCHITECT · advising/ })).toBeUndefined()
+  await before.unmount()
+
+  await row('response', 'srvR')
+  const after = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+  expect(await after.find({ text: /ARCHITECT · advising/ })).toBeDefined()
   await after.unmount()
 })
 
@@ -466,6 +574,25 @@ test("a background architect's advice is read from its hand-back", async ($, on)
   })
   const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
   expect(await ui.find({ text: /» Ship it after one more gate test\./ })).toBeDefined()
+  await ui.unmount()
+})
+
+// From #35, thanks @ai94iq: the prompt line, an agent's task and answer, and advice were stored as they came.
+test('prompts, agent tasks and answers, and advice reach the pane masked and without control bytes', async ($, on) => {
+  engine(on)
+  let n = 0
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: `rd${++n}` }))
+  await $.turn.start({ text: 'use AKIAIOSFODNN7EXAMPLE now', turnId: 'RD1' })
+  await $.agent.spawn(spawn('general-purpose', 'deploy with AKIAIOSFODNN7EXAMPLF\u001b[2J'))
+  await $.turn.complete({ answer: 'key AKIAIOSFODNN7EXAMPLG done', durationMs: 10, isAborted: false, turnId: 'RD2', agentId: 'rd1', reason: 'answer' })
+  await $.agent.spawn(spawn('fable-advisor:fable-advisor', 'final review'))
+  await $.turn.complete({ answer: 'Rotate password=hunter2 before shipping.', durationMs: 10, isAborted: false, turnId: 'RD3', agentId: 'rd2', reason: 'answer' })
+  const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+  await ui.press({ key: 'card-rd1' }) // the expanded card: the whole task and the answer
+  for (const text of [/^use ••• now$/, /^deploy with •••\[2J$/, /» key ••• done/, /» Rotate password=••• before shipping\./]) {
+    expect(await ui.find({ text })).toBeDefined()
+  }
+  expect(await ui.find({ text: /IOSFODNN7|hunter2|\u001b/ })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -815,10 +942,124 @@ test('a compaction-window read is claimed once per model window, missed reads re
   expect(forgetCompactRead({ ...u, compactWindow: 400_000 }).compactWindow).toBe(null)
 })
 
+// Claude Code's built-in guard keeps session.compact from user plugins. Claude Code reports no fill
+// until the first response after a new session, a /clear or a compaction, so a main-loop request that
+// finds none after a response came back follows a compaction: counted, marked as an estimate.
+const fillHost = ($: Parameters<TestBody>[0], on: On) => {
+  engine(on)
+  on('session.end', (_$, e) => ({ sessionId: e.sessionId }))
+  on('session.measure', (_$, e) => ({ changed: e.changed }))
+  let veto: string | undefined
+  on('session.compact', (_$, e) => (veto ? { skip: veto } : { messages: e.messages }))
+  let fill: number | undefined
+  on('session.usage', () => ({ value: { startedAt: 0, rateLimits: [], context: { window: 1_000_000, ...(fill !== undefined ? { tokens: fill } : {}) } } }))
+  const usage = { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 60_000, cache_creation_input_tokens: 0, model: 'x' }
+  on('turn.step', async function* () {
+    return { turnId: 'C1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn' as const, usage }
+  })
+  return {
+    /** One model request: the fill Claude Code reports as it goes out, then its response. */
+    request: async (tokens: number | undefined, agentId?: string) => {
+      fill = tokens
+      const s = $.turn.step({ turnId: 'C1', index: 0, model: 'claude-opus-5-5', messageCount: 1, ...(agentId ? { agentId } : {}) })
+      for await (const _ of s) void _
+      await s.result
+    },
+    measure: (tokens: number) => $.session.measure({ context: { window: 1_000_000, tokens, percent: tokens / 10_000 }, rateLimits: [], changed: ['context'] }),
+    /** Compactions from here on come back skipped with this reason, as a blocking PreCompact hook's do; undefined lets them run. */
+    vetoCompactions: (why: string | undefined) => {
+      veto = why
+    },
+    /** The compaction mark the main box shows, whether it says `(estimated)`, and how many log lines say compacted. */
+    shown: async () => {
+      const ui = await $.ui.mount({ ...pane(64), surface: 'terminal' })
+      const mark = (await ui.find({ type: 'Text', text: /^⟲/ }))?.text ?? null
+      const isEstimated = (await ui.find({ type: 'Text', text: /^\(estimated\)$/ })) !== undefined
+      const logged = (await ui.findAll({ type: 'Text', text: /^context compacted/ })).map(n => n.text)
+      await ui.unmount()
+      return { mark, isEstimated, logged }
+    },
+  }
+}
+
+test('under the built-in guard a request that finds the context emptied counts an estimated compaction', async ($, on) => {
+  const h = fillHost($, on)
+  await h.measure(60_000)
+  await h.request(undefined) // a new session's first request: nothing to have emptied
+  await h.request(60_000)
+  expect(await h.shown()).toEqual({ mark: null, isEstimated: false, logged: [] })
+  await h.request(undefined)
+  expect(await h.shown()).toEqual({ mark: '⟲~1', isEstimated: true, logged: ['context compacted (estimated)'] })
+  // Compacted again after one response, as auto-compaction can within a turn; a subagent's own window is not the main one.
+  await h.request(undefined)
+  await h.request(undefined, 'sub1')
+  expect((await h.shown()).mark).toBe('⟲~2')
+  // The label is left out where the line is short; nothing spills.
+  const spills: string[] = []
+  for (const surface of ['terminal', 'desktop'] as const) {
+    for (const cols of [24, 28, 32, 36, 40, 64, 120]) {
+      for (const placement of ['dock', 'inline'] as const) {
+        const ui = await $.ui.mount({ ...pane(cols), props: { ...pane(cols).props, placement }, surface })
+        for (const s of spillsOf(await ui.drawn(), cols)) spills.push(`${surface} ${placement} ${cols}: ${s}`)
+        await ui.unmount()
+      }
+    }
+  }
+  expect(spills).toEqual([])
+  // A /clear empties the context too, and isn't a compaction.
+  await $.session.end({ reason: 'clear', sessionId: 's' } as never)
+  await h.request(undefined)
+  await h.measure(30_000)
+  expect((await h.shown()).mark).toBe('⟲~2')
+  // So can a /resume into another conversation, before its first response.
+  await $.session.end({ reason: 'resume', sessionId: 's' } as never)
+  await h.request(undefined)
+  expect((await h.shown()).mark).toBe('⟲~2')
+})
+
+test('once session.compact reaches Flightdeck its count is the real one: estimates before it are dropped, none after', async ($, on) => {
+  const h = fillHost($, on)
+  await h.measure(60_000)
+  await h.request(60_000)
+  await h.request(undefined) // a rewind to the first prompt reads like a compaction
+  expect((await h.shown()).mark).toBe('⟲~1')
+  await $.session.compact({ trigger: 'auto', messages: [{ role: 'user', text: 'the summary', toolUses: [] }] })
+  await h.request(undefined)
+  await h.request(60_000)
+  await h.request(undefined)
+  expect(await h.shown()).toEqual({ mark: '⟲1', isEstimated: false, logged: ['context compacted (estimated)', 'context compacted (auto)'] })
+})
+
+test('a compaction that comes back skipped is neither counted nor logged', async ($, on) => {
+  const h = fillHost($, on)
+  await h.measure(60_000)
+  const compact = () => $.session.compact({ trigger: 'manual', messages: [{ role: 'user', text: 'the summary', toolUses: [] }] })
+  h.vetoCompactions('a PreCompact hook blocked it')
+  await compact()
+  expect(await h.shown()).toEqual({ mark: null, isEstimated: false, logged: [] })
+  h.vetoCompactions(undefined)
+  await compact()
+  expect(await h.shown()).toEqual({ mark: '⟲1', isEstimated: false, logged: ['context compacted (manual)'] })
+})
+
 test("a surface module's fault key is the same for the hook's path, either separator, and the drawing's name", () => {
   expect(faultKey('desktop', 'hooks/rail.tsx')).toBe('desktop:rail.tsx')
   expect(faultKey('desktop', 'hooks\\rail.tsx')).toBe(faultKey('desktop', 'rail.tsx'))
   expect(faultKey('terminal', 'hooks/elapsed.tsx')).not.toBe(faultKey('desktop', 'hooks/elapsed.tsx'))
+})
+
+test("Text's monospaced face is asked of 2.1.299 and later only, read from the release", () => {
+  const at = (version: string, base?: string) => knowsMono({ version, ...(base !== undefined ? { base } : {}) })
+  expect([at('2.1.287', '2.1.287'), at('2.1.295', '2.1.295'), at('2.1.298', '2.1.298')]).toEqual([false, false, false])
+  expect([at('2.1.299', '2.1.299'), at('2.1.309', '2.1.309'), at('2.2.0', '2.2.0'), at('3.0.0', '3.0.0')]).toEqual([true, true, true, true])
+  expect([at('2.0.999', '2.0.999'), at('1.9.400', '1.9.400')]).toEqual([false, false])
+  // A development build: its base names the release, its version the build.
+  expect(at('2.1.300-dev.20261001.t101500.sha1a2b3c4', '2.1.300-dev')).toBe(true)
+  expect(at('2.1.296-dev.20260920.t101500.sha1a2b3c4', '2.1.296-dev')).toBe(false)
+  // No base: the version itself, when it is spelled as a release.
+  expect([at('2.1.310'), at('2.1.290')]).toEqual([true, false])
+  // Nothing to read: no face.
+  expect([at('local'), at(''), knowsMono(null), knowsMono(undefined)]).toEqual([false, false, false, false])
 })
 
 test('switching to another model with the same window reads its compaction window afresh', async ($, on) => {
@@ -1109,9 +1350,50 @@ test('a single agent card fits from 24 columns, and the time axis scales to the 
   expect(failures).toEqual([])
 })
 
-test('a running connector keeps its length every frame: one face, clipped at its width, the dot still moving', async ($, on) => {
+/** The engine's answer to `$.session.version()`: a release, or a refusal; a function is asked at each call. */
+const engineAt = (on: On, version: string | null | (() => string | null)) =>
+  on('session.version', () => {
+    const v = typeof version === 'function' ? version() : version
+    return v === null ? { deny: 'no version here' } : { value: { version: v, base: v } }
+  })
+
+/** A plugin whose pane is one Text in the monospaced face, for `kitHasMono`. */
+const monoProbe: Plugin = {
+  name: 'mono-probe',
+  register(on) {
+    on('ui.render', { component: 'Pane', requestId: 'mono-probe' }, ($, e) => {
+      const { Text } = $.ui.resolve(e)
+      return h(Text, { mono: true }, '─') as RenderElement
+    })
+  },
+}
+
+/**
+ * Whether the engine `claude plugin test` runs on draws `Text`'s `mono` (2.1.299 and later), as CI runs the
+ * tests on the oldest Claude Code the README names as well as a newer one. Nothing in the kit answers
+ * `$.session.version()` (a test pins it with engineAt), so a drawing is asked instead: `monoProbe`'s, which
+ * the test loads in `plugins`. False when the engine refuses the prop. It is a call on `$`, so the test's
+ * hooks go in before it.
+ */
+const kitHasMono = async ($: Parameters<TestBody>[0]): Promise<boolean> => {
+  try {
+    const ui = await $.ui.mount({ ...pane(24), plugin: 'mono-probe', requestId: 'mono-probe', surface: 'terminal' })
+    await ui.drawn()
+    await ui.unmount()
+    return true
+  } catch (err) {
+    if (/Text prop "mono" is not allowed/.test(String(err))) return false
+    throw err
+  }
+}
+
+test('a running connector keeps its length every frame: one face, clipped at its width, the dot still moving', { plugins: [monoProbe] }, async ($, on) => {
   engine(on)
+  // The monospaced face where the engine running the tests has it; before 2.1.299 an engine of that age, and none.
+  let hasMono = false
+  engineAt(on, () => (hasMono ? '2.1.309' : '2.1.295'))
   on('tool.check', () => ({ decision: 'allow' }))
+  hasMono = await kitHasMono($)
   await $.tool.check({ tool: 'Read', input: { file_path: '/a' }, tool_use_id: 'r1' })
   await $.turn.start({ text: 'go', turnId: 'R1' }) // a turn running: the connectors animate
   for (const surface of ['desktop', 'terminal'] as const) {
@@ -1131,7 +1413,7 @@ test('a running connector keeps its length every frame: one face, clipped at its
       // The box is the line's width and clips; its text is that width and four spare cells, every frame.
       expect([tree.type, tree.props?.width, tree.props?.overflow]).toEqual(['Box', 64, 'hidden'])
       expect(cellsOf(line)).toBe(64 + 4)
-      expect(texts.every(t => t.props?.mono === true)).toBe(true)
+      expect(texts.every(t => t.props?.mono === (hasMono ? true : undefined))).toBe(true)
       expect(/^[─●•┬┴]+$/.test(line)).toBe(true)
       const head = [...line].slice(0, 64).indexOf('●')
       if (head >= 0) heads.add(head)
@@ -1140,4 +1422,85 @@ test('a running connector keeps its length every frame: one face, clipped at its
     expect(heads.size > 5).toBe(true) // the dot travels along the line
     await ui.unmount()
   }
+})
+
+/** Every Text in a drawing that names `mono`, true or false: an engine before 2.1.299 has no such prop. */
+const monoTexts = (n: unknown, out: string[], path: string): string[] => {
+  if (!isDrawn(n)) return out
+  const here = `${path}/${String(n.props?.key ?? n.type)}`
+  if (n.type === 'Text' && n.props !== undefined && 'mono' in n.props) out.push(here)
+  ;(n.children ?? []).forEach((c, i) => monoTexts(c, out, `${here}[${i}]`))
+  return out
+}
+
+/**
+ * A turn running with a check in the gate, on an engine at `version` (null: one that won't say; a function:
+ * the release to pin, told whether the engine running the tests draws the face, with `monoProbe` loaded),
+ * drawn at 64 columns on the terminal and the desktop app for a few frames: the Texts that name `mono`, in
+ * the pane and in its animated connectors, the connectors' lines (each a Client, or a still Text with motion
+ * off), and what kitHasMono said when it was asked.
+ */
+const facesAt = async ($: Parameters<TestBody>[0], on: On, version: string | null | ((hasMono: boolean) => string)) => {
+  engine(on)
+  let pinned = typeof version === 'function' ? null : version
+  engineAt(on, () => pinned)
+  on('tool.check', () => ({ decision: 'allow' }))
+  let hasMono: boolean | undefined
+  if (typeof version === 'function') {
+    hasMono = await kitHasMono($)
+    pinned = version(hasMono)
+  }
+  await $.tool.check({ tool: 'Read', input: { file_path: '/a' }, tool_use_id: 'r1' })
+  await $.turn.start({ text: 'go', turnId: 'R1' })
+  const named: string[] = []
+  const lines: string[] = []
+  const walkLines = (n: unknown) => {
+    if (!isDrawn(n)) return
+    if (n.type === 'Text' && /^─{64}$/.test(textOf(n))) lines.push(textOf(n))
+    else (n.children ?? []).forEach(walkLines)
+  }
+  for (const surface of ['terminal', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...pane(64), surface })
+    for (let frame = 0; frame < 3; frame += 1) {
+      const tree = await ui.drawn()
+      monoTexts(tree, named, surface)
+      walkLines(tree)
+      for (const key of ['link-gate', 'link-receipt']) {
+        if ((await ui.find({ key }))?.type !== 'Client') continue
+        const rail = await ui.drawn({ in: key })
+        monoTexts(rail, named, `${surface}:${key}`)
+        lines.push(textOf(rail))
+      }
+      await ui.advance(110)
+    }
+    await ui.unmount()
+  }
+  return { named, lines, hasMono }
+}
+
+// #28: on 2.1.295 the pane went empty at the first prompt, when the first connector was drawn with `mono`.
+test('on an engine before 2.1.299 nothing asks for the monospaced face, and the connectors still run', async ($, on) => {
+  const { named, lines } = await facesAt($, on, '2.1.295')
+  expect(named).toEqual([])
+  // Both connectors, on both surfaces, every frame: still animated, still clipped at 64 from 68 cells.
+  expect(lines.length).toBe(2 * 2 * 3)
+  expect(lines.every(l => cellsOf(l) === 64 + 4 && /^[─●•┬┴]+$/.test(l))).toBe(true)
+  expect(lines.some(l => /[●•]/.test(l))).toBe(true)
+})
+
+test('an engine that will not say its version gets no monospaced face either', async ($, on) => {
+  expect((await facesAt($, on, null)).named).toEqual([])
+})
+
+test('with motion off, the still connector is drawn without the face before 2.1.299', { options: { motion: 'off' } }, async ($, on) => {
+  const { named, lines } = await facesAt($, on, '2.1.295')
+  expect(named).toEqual([])
+  expect(lines.length).toBe(2 * 2 * 3)
+})
+
+test('with motion off, the still connector keeps the face from 2.1.299', { plugins: [monoProbe], options: { motion: 'off' } }, async ($, on) => {
+  // An engine running the tests that predates the face refuses it: there, one of that age, and no face.
+  const { named, lines, hasMono } = await facesAt($, on, kit => (kit ? '2.1.299' : '2.1.295'))
+  expect(lines.length).toBe(2 * 2 * 3)
+  expect(named.length).toBe(hasMono ? lines.length : 0)
 })

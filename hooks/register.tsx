@@ -20,14 +20,21 @@ import {
   cellWidth,
   piecesThatFit,
   cardTitle,
+  afterCompactHooked,
   afterCompactRead,
+  afterFillRead,
+  afterResponse,
   claimCompactRead,
+  compactMark,
   contextFill,
   faultKey,
   forgetCompactRead,
+  knowsMono,
   titleLines,
   consultTimeline,
   describeInput,
+  redact,
+  stripControl,
   endConsult,
   fitLegend,
   fmtClock,
@@ -41,6 +48,7 @@ import {
   isLoopActive,
   kTokens,
   lanes,
+  cardsFit,
   limitLabel,
   limitOf,
   fmtResetIn,
@@ -98,6 +106,14 @@ async function getMain($: EngineInterface): Promise<Main> {
 }
 async function getUsage($: EngineInterface): Promise<Usage> {
   return normalize(DEFAULT_USAGE, await read($, usage))
+}
+/** Whether this engine's Text takes `mono`; false when it can't say, or has no `$.session.version` to ask. */
+async function readMono($: EngineInterface): Promise<boolean> {
+  try {
+    return knowsMono(await $.session.version())
+  } catch {
+    return false
+  }
 }
 async function getArchitect($: EngineInterface): Promise<Architect> {
   const a = normalize(DEFAULT_ARCHITECT, await read($, architect))
@@ -176,7 +192,7 @@ async function consultStarted($: EngineInterface, cfg: Config, id: string, via: 
 
 async function consultEnded($: EngineInterface, cfg: Config, advice: string | null, id?: string) {
   const at = await $.clock.now()
-  const first = advice?.split('\n').find(l => l.trim()) ?? null
+  const first = advice ? (redact(advice).split('\n').find(l => l.trim()) ?? null) : null
   const text = first ? shorten(first.replace(/^[#>*\s-]+/, ''), 160) : null
   await update($, architect, a => endConsult(normalize(DEFAULT_ARCHITECT, a), at, text, id))
   await update($, turn, t => ({ ...normalize(DEFAULT_TURN, t), isReviewing: false }))
@@ -259,6 +275,7 @@ export const register: Register = (on, options) => {
         window: u.context.window,
         compactFor: resumedWindow,
         compactMisses: 0,
+        hasFill: u.context.tokens !== undefined,
         costUsd: u.cost?.usd ?? null,
         limits: u.rateLimits.map(limitOf),
       }))
@@ -278,6 +295,8 @@ export const register: Register = (on, options) => {
       await resetAll($)
       await refreshStatus($, cfg)
     }
+    // The process goes on in another conversation, whose first request may find no fill: no compaction.
+    if (e.reason === 'clear' || e.reason === 'resume') await update($, usage, x => ({ ...normalize(DEFAULT_USAGE, x), hasFill: false }))
     return next(e)
   })
 
@@ -334,7 +353,8 @@ export const register: Register = (on, options) => {
       const advice = adviceLine(back.body)
       if (advice && advice !== a.lastAdvice) await noteAdvice($, cfg, advice)
     } else if (e.text) {
-      const p = promptLine(e.text)
+      // Masked before the cut, so a key the cut would split is masked whole.
+      const p = promptLine(redact(e.text))
       await say($, p.who, p.text)
     }
     return next(e)
@@ -350,6 +370,23 @@ export const register: Register = (on, options) => {
         return { ...x, model: e.model, effort: String(e.effort ?? x.effort), steps: x.steps + 1 }
       })
       if (isNewModel) await update($, usage, x => forgetCompactRead(normalize(DEFAULT_USAGE, x)))
+      // Under the built-in guard session.compact never runs here. A request that finds the context
+      // emptied after a response came back follows a compaction: counted as an estimate (afterFillRead).
+      const [u0, live, at] = await Promise.all([getUsage($), $.session.usage().catch(() => null), $.clock.now()])
+      let hasFill = u0.hasFill
+      if (live) {
+        const read = afterFillRead(u0, live.context.tokens !== undefined, at)
+        hasFill = read.usage.hasFill
+        let isCompaction = false
+        if (read.usage !== u0) {
+          await update($, usage, x => {
+            const r = afterFillRead(normalize(DEFAULT_USAGE, x), live.context.tokens !== undefined, at)
+            isCompaction = r.isCompaction
+            return r.usage
+          })
+        }
+        if (isCompaction) await say($, 'main', 'context compacted (estimated)')
+      }
       // Time the response as it passes: its first piece that is neither the engine's envelope nor the
       // stop. One clock read in the stream and nothing stored until it has ended.
       const sentAt = await $.clock.now()
@@ -362,6 +399,8 @@ export const register: Register = (on, options) => {
       const result = await s.result
       const speed = result.usage ? stepSpeed(sentAt, firstAt) : null
       if (speed) await update($, main, m => ({ ...normalize(DEFAULT_MAIN, m), speed }))
+      // Marked here, not at the next request: two compactions can come with one response between them.
+      if (result.usage && !hasFill) await update($, usage, x => afterResponse(normalize(DEFAULT_USAGE, x)))
       return result
     }
     const id = e.agentId
@@ -423,8 +462,11 @@ export const register: Register = (on, options) => {
   })
 
   on('session.compact', async ($, e, next) => {
+    // Any compaction reaching this hook, a subagent's or a precompute too, means the guard isn't in the way.
+    if (!(await getUsage($)).isCompactHooked) await update($, usage, x => afterCompactHooked(normalize(DEFAULT_USAGE, x)))
     const done = await next(e)
-    if (!e.agentId && e.trigger !== 'precompute') {
+    // A skip is a veto, by a plugin or a blocking PreCompact hook: the conversation stays as it was.
+    if (!done.skip && !e.agentId && e.trigger !== 'precompute') {
       const now = await $.clock.now()
       await update($, usage, x => {
         const u = normalize(DEFAULT_USAGE, x)
@@ -503,7 +545,8 @@ export const register: Register = (on, options) => {
   })
 
   // A server-side review tool never reaches tool.call: it shows only in the assistant's rows.
-  on('session.append', async ($, e, next) => {
+  // Only response rows carry them. A managed plugin may pass user plugins over on other doors.
+  on('session.append', { door: 'response' }, async ($, e, next) => {
     if (!e.agentId && e.message.type === 'assistant') {
       const a = await getArchitect($)
       // Consults this row opened: their result may be in the same row, after the stale read above.
@@ -547,7 +590,8 @@ export const register: Register = (on, options) => {
       id,
       type: e.name ?? e.subagentType,
       model: started.model,
-      description: e.description,
+      // Kept whole for the expanded card, so masked and cleaned here rather than by a cut.
+      description: stripControl(redact(e.description ?? '')),
       spawnedAt: await $.clock.now(),
     }
     // Decided in the write: a resume whose first step already put its card back to running is not logged again.
@@ -593,7 +637,7 @@ export const register: Register = (on, options) => {
       await update($, agents, list =>
         listOf<unknown>(list)
           .map(normalizeCard)
-          .map(c => (c.id === id ? { ...c, status, endedAt: now, answer: shorten(e.answer, 400) } : c)),
+          .map(c => (c.id === id ? { ...c, status, endedAt: now, answer: shorten(redact(e.answer), 400) } : c)),
       )
       // This run's own length: a resumed agent's card clock also spans the idle time between runs.
       const took = fmtDuration(e.durationMs)
@@ -608,7 +652,9 @@ export const register: Register = (on, options) => {
   // ---------------------------------------------------------------- drawing
 
   // After a surface module faults on a surface, this load draws it there as plain text; the other
-  // module, and other surfaces, keep theirs. Keyed by faultKey: `desktop:rail.tsx`.
+  // module, and other surfaces, keep theirs. Keyed by faultKey: `desktop:rail.tsx`. `ui.fault` came in
+  // Claude Code 2.1.289, and an older engine refuses to load a module that hooks it: the floor the README
+  // states and CI's oldest leg tests.
   const faulted = new Set<string>()
   on('ui.fault', async ($, e, next) => {
     const key = faultKey(e.surface, e.module)
@@ -620,13 +666,19 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  // Text's `mono` came in Claude Code 2.1.299, after the 2.1.289 Flightdeck supports. An older engine refuses
+  // the prop ("Text prop "mono" is not allowed"): a connector drawn with it unmounts the pane, from the first
+  // prompt on, when the first connector appears (#28). So the connectors ask for the face only where the
+  // engine says it is that new, read once per load.
+  let monoRead: Promise<boolean> | null = null
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const els = $.ui.resolve(e)
     const { Box, Text, Button } = els
     const hasClient = 'Client' in els
     const hasRail = hasClient && !faulted.has(faultKey(e.surface, 'rail.tsx'))
     const hasClock = hasClient && !faulted.has(faultKey(e.surface, 'elapsed.tsx'))
-    const [m, u, a, g, cards, lp, lines, t, r, v, now] = await Promise.all([
+    const [m, u, a, g, cards, lp, lines, t, r, v, now, mono] = await Promise.all([
       getMain($),
       getUsage($),
       getArchitect($),
@@ -638,6 +690,7 @@ export const register: Register = (on, options) => {
       read($, receipt),
       getView($),
       $.clock.now(),
+      (monoRead ??= readMono($)),
     ])
     // The body's own width, down to the narrowest dock Claude Code seats (24): a wider drawing is cut off at the frame.
     const W = Math.max(24, e.props.bodyColumns)
@@ -671,10 +724,10 @@ export const register: Register = (on, options) => {
           module="./rail.tsx"
           width={width}
           height={1}
-          props={{ active, width, color, dim: C.faint, marks, isMerge }}
+          props={{ active, width, color, dim: C.faint, marks, isMerge, mono }}
         />
       ) : (
-        <Text color={C.faint} mono>
+        <Text color={C.faint} {...(mono ? { mono: true } : {})}>
           {'─'.repeat(Math.max(1, width))}
         </Text>
       )
@@ -775,7 +828,9 @@ export const register: Register = (on, options) => {
                   ],
                 },
                 u.tokens !== null ? { spans: [{ text: `${kTokens(u.tokens)}/${kTokens(ctxFill.window)}`, dim: true }] } : null,
-                u.compactions > 0 ? { spans: [{ text: `⟲${u.compactions}`, color: C.amber }], lead: 1 } : null,
+                u.compactions > 0 ? { spans: [{ text: compactMark(u), color: C.amber }], lead: 1 } : null,
+                // Left out first when the line is short; the ~ in the mark still says it.
+                u.compactions > 0 && u.isCompactEstimate ? { spans: [{ text: '(estimated)', color: C.faint }] } : null,
               ],
               w - 4,
             )
@@ -943,7 +998,7 @@ export const register: Register = (on, options) => {
 
     const agentsPanel = (w: number) => {
       // Cards need 20 columns each; when the pane can't hold the limit, lanes take over.
-      const fit = Math.max(1, Math.min(cfg.maxCards, Math.floor((w + 1) / 21)))
+      const fit = cardsFit(w, cfg.maxCards)
       const useLanes = cards.length > fit
       const isNarrow = w < 40
       const header = (
@@ -1173,24 +1228,31 @@ export const register: Register = (on, options) => {
                   : logPanel(w)
 
     // Panels with the flow between them; the agents panel draws its own rails.
-    const column = (ps: Panel[], w: number) => (
-      <Box flexDirection="column" width={w}>
-        {ps.map((p, i) => {
-          const prev = ps[i - 1]
-          const link =
-            i === 0 || p === 'agents' || prev === 'agents' || p === 'log' || p === 'loops' || prev === 'loops'
-              ? null
-              : rail(`link-${p}`, p === 'architect' ? advising : m.isRunning, p === 'architect' ? C.arch : C.main, w)
-          return (
-            <Box flexDirection="column">
-              {link}
-              {draw(p, w)}
-              {p === 'agents' ? expandedPanel(w) : null}
-            </Box>
-          )
-        })}
-      </Box>
-    )
+    const column = (ps: Panel[], w: number) => {
+      // The agents panel only ends in a downward merge rail as stacked cards with none expanded. As
+      // swimlanes, or with a card expanded below them, it ends on a plain box, so the panel after it
+      // needs the same connector every other box gets rather than butting straight against it.
+      // The log's row budget (`used`) has a spare row for lanes; an expanded card's rows are estimated there anyway.
+      const agentsEndsConnected = cards.length <= cardsFit(w, cfg.maxCards) && !expandedCard
+      return (
+        <Box flexDirection="column" width={w}>
+          {ps.map((p, i) => {
+            const prev = ps[i - 1]
+            const link =
+              i === 0 || p === 'agents' || (prev === 'agents' && agentsEndsConnected) || p === 'log' || p === 'loops' || prev === 'loops'
+                ? null
+                : rail(`link-${p}`, p === 'architect' ? advising : m.isRunning, p === 'architect' ? C.arch : C.main, w)
+            return (
+              <Box flexDirection="column">
+                {link}
+                {draw(p, w)}
+                {p === 'agents' ? expandedPanel(w) : null}
+              </Box>
+            )
+          })}
+        </Box>
+      )
+    }
 
     // Desktop draws the agents' time axis as SVG under the panels.
     const svgLanes =
@@ -1247,11 +1309,11 @@ export const register: Register = (on, options) => {
                       { text: mg.on, color: (ctxFill.pct ?? 0) >= 80 ? C.warn : C.main },
                       { text: mg.off, color: C.faint },
                       { text: ` ${Math.round(ctxFill.pct ?? 0)}%` },
-                      ...(u.compactions > 0 ? [{ text: ` ⟲${u.compactions}`, color: C.amber }] : []),
+                      ...(u.compactions > 0 ? [{ text: ` ${compactMark(u)}`, color: C.amber }] : []),
                     ],
                   }
                 : u.compactions > 0
-                  ? { spans: [{ text: `⟲${u.compactions}`, color: C.amber }] }
+                  ? { spans: [{ text: compactMark(u), color: C.amber }] }
                   : null,
               u.costUsd !== null ? { spans: [{ text: `· ${fmtUsd(u.costUsd)}`, dim: true }] } : null,
               showArchitect ? { spans: [{ text: `· ${cfg.architectLabel.toLowerCase()} ${advising ? 'advising' : a.consults.length}`, color: C.arch }] } : null,
