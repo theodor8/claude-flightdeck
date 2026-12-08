@@ -25,7 +25,7 @@ merge from upstream conflicts only where it touches these lines:
 
 ## Setup
 
-Needs Node 22 or later, Claude Code 2.1.287 or later (mods), and `~/.local/bin` on your `PATH`.
+Needs Node 22 or later, Claude Code 2.1.289 or later (as upstream), and `~/.local/bin` on your `PATH`.
 
 ```sh
 cd ~/dev/claude-flightdeck/viewer && npm install
